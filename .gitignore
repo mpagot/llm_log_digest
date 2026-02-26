@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environment
+.venv/
+
+# uv / build artifacts
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Environment and secrets
+.env
+.env.*
+
+# Databases and exported data
+*.db
+*.sqlite
+*.sqlite3
+
+# Working artifacts
+commit_message.txt
