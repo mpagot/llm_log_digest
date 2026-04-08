@@ -2,6 +2,7 @@ import hashlib
 import json
 import argparse
 import re
+import signal
 import sqlite3
 from pathlib import Path
 from datetime import datetime, date, timedelta, timezone
@@ -849,7 +850,7 @@ def show_stats(project_id=None, session_file=None):
             print(f"  {k:<25}: {v}")
 
 
-def search_history(query, project_id=None):
+def search_history(query, project_id=None, user_only=False, full_content=False):
     try:
         pattern = re.compile(query, re.IGNORECASE)
     except re.error as e:
@@ -884,6 +885,9 @@ def search_history(query, project_id=None):
                 continue
 
             for msg in data.get("messages", []):
+                if user_only and msg.get("type", "").lower() != "user":
+                    continue
+
                 content = get_clean_message_content(msg)
                 if pattern.search(content):
                     results.append(
@@ -900,11 +904,18 @@ def search_history(query, project_id=None):
     print("=" * 80)
     for r in results:
         ts = parse_ts(r["timestamp"])
+        ts_display = ts if ts else (r["timestamp"] if r["timestamp"] else "Unknown")
         print(
-            f"[{ts if ts else r['timestamp']}] {r['project']} / {r['session']} ({r['type']})"
+            f"[{ts_display}] {r['project']} / {r['session']} ({r['type']})"
         )
-        snippet = r["content"].replace("\n", " ")[:100]
-        print(f"  > {snippet}...")
+        if full_content:
+            lines = r["content"].split("\n")
+            print(f"  > {lines[0]}")
+            for line in lines[1:]:
+                print(f"    {line}")
+        else:
+            snippet = r["content"].replace("\n", " ")[:100]
+            print(f"  > {snippet}...")
         print("-" * 40)
     print(f"Found {len(results)} matches.")
 
@@ -1022,6 +1033,18 @@ def main():
     p_search.add_argument(
         "--project", type=str, default=None, help="Limit search to a project ID"
     )
+    p_search.add_argument(
+        "-u",
+        "--user-only",
+        action="store_true",
+        help="Only search within user prompts",
+    )
+    p_search.add_argument(
+        "-f",
+        "--full-content",
+        action="store_true",
+        help="Print the full message content instead of a one-line snippet",
+    )
 
     # daily-digest
     p_digest = subparsers.add_parser(
@@ -1064,7 +1087,7 @@ def main():
         show_stats(args.project, args.session)
 
     elif args.command == "search":
-        search_history(args.query, args.project)
+        search_history(args.query, args.project, args.user_only, args.full_content)
 
     elif args.command == "daily-digest":
         target_date = date.today()
@@ -1081,4 +1104,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     main()
