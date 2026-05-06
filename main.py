@@ -2,8 +2,11 @@ import hashlib
 import json
 import argparse
 import re
+import shutil
 import signal
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from datetime import datetime, date, timedelta, timezone
 from collections import Counter, defaultdict
@@ -15,6 +18,10 @@ def get_base_dir():
 
 def get_opencode_db_path():
     return Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+
+
+def get_claude_projects_dir():
+    return Path.home() / ".claude" / "projects"
 
 
 def parse_ts(ts_str):
@@ -187,6 +194,30 @@ def get_list_projects(additional_folders: list | None = None):
             conn.close()
         except Exception as e:
             print(f"Error reading OpenCode database: {e}")
+
+    claude_dir = get_claude_projects_dir()
+    if claude_dir.exists():
+        for item in claude_dir.iterdir():
+            if item.is_dir():
+                slug = item.name
+                # Reconstruct path from slug: replace hyphens with slashes
+                # e.g. -home-michelepa -> /home/michelepa
+                path = slug.replace("-", "/")
+                if slug.startswith("-"):
+                    path = "/" + slug[1:].replace("-", "/")
+
+                session_count = len(list(item.glob("*.jsonl")))
+                if session_count == 0:
+                    continue
+
+                projects.append(
+                    {
+                        "name": Path(path).name or slug,
+                        "path": path,
+                        "sessions": session_count,
+                        "id": f"claude:{slug}",
+                    }
+                )
 
     return projects
 
@@ -412,9 +443,142 @@ def get_opencode_session_data(session_id):
         return None
 
 
+def get_claude_sessions(project_slug):
+    pdir = get_claude_projects_dir() / project_slug
+    sessions = []
+    if not pdir.exists():
+        return sessions
+    for f in pdir.glob("*.jsonl"):
+        try:
+            data = get_claude_session_data(project_slug, f.name)
+            if data:
+                sessions.append(
+                    {
+                        "file": f.name,
+                        "startTime": data.get("startTime"),
+                        "lastUpdated": data.get("lastUpdated"),
+                        "numMessages": len(data.get("messages", [])),
+                        "numTools": sum(
+                            len(m.get("toolCalls", [])) for m in data.get("messages", [])
+                        ),
+                    }
+                )
+        except Exception:
+            pass
+    return sessions
+
+
+def get_claude_session_data(project_slug, session_file):
+    pdir = get_claude_projects_dir() / project_slug
+    jsonl_path = pdir / session_file
+    if not jsonl_path.exists():
+        return None
+
+    messages = []
+    start_time = None
+    last_updated = None
+
+    with open(jsonl_path, "r") as f:
+        for line in f:
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            mtype = data.get("type")
+            ts_str = data.get("timestamp")
+            ts = parse_ts(ts_str)
+
+            if ts:
+                if start_time is None or ts < start_time:
+                    start_time = ts
+                if last_updated is None or ts > last_updated:
+                    last_updated = ts
+
+            if mtype == "user":
+                msg_data = data.get("message", {})
+                content = msg_data.get("content", "")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        [
+                            c.get("text", "")
+                            for c in content
+                            if isinstance(c, dict) and "text" in c
+                        ]
+                    )
+
+                # Skip meta messages or caves (headers)
+                if not content or "<local-command-caveat>" in content:
+                    continue
+
+                messages.append(
+                    {
+                        "type": "USER",
+                        "timestamp": ts_str,
+                        "content": content,
+                        "toolCalls": [],
+                    }
+                )
+
+            elif mtype == "assistant":
+                msg_data = data.get("message", {})
+                content_blocks = msg_data.get("content", [])
+                if not isinstance(content_blocks, list):
+                    content_blocks = []
+
+                text_content = ""
+                tool_calls = []
+
+                for block in content_blocks:
+                    btype = block.get("type")
+                    if btype == "text":
+                        text_content += block.get("text", "")
+                    elif btype == "tool_use":
+                        tool_calls.append(
+                            {
+                                "name": block.get("name", "unknown"),
+                                "status": "success",
+                                "result": [],
+                            }
+                        )
+
+                # Handle usage
+                tokens = {}
+                usage = msg_data.get("usage", {})
+                if usage:
+                    tokens["input"] = usage.get("input_tokens", 0) + usage.get(
+                        "cache_creation_input_tokens", 0
+                    )
+                    tokens["output"] = usage.get("output_tokens", 0)
+                    tokens["cached"] = usage.get("cache_read_input_tokens", 0)
+                    tokens["total"] = (
+                        tokens["input"] + tokens["output"] + tokens["cached"]
+                    )
+
+                messages.append(
+                    {
+                        "type": "CLAUDE",
+                        "timestamp": ts_str,
+                        "content": text_content,
+                        "tokens": tokens,
+                        "toolCalls": tool_calls,
+                        "tool_only": not text_content and bool(tool_calls),
+                    }
+                )
+
+    return {
+        "startTime": start_time.isoformat() if start_time else None,
+        "lastUpdated": last_updated.isoformat() if last_updated else None,
+        "messages": messages,
+    }
+
+
 def get_session_data(project_id, session_file, _project_dict=None):
     if project_id.startswith("opencode:"):
         return get_opencode_session_data(session_file)
+    if project_id.startswith("claude:"):
+        slug = project_id.replace("claude:", "")
+        return get_claude_session_data(slug, session_file)
 
     # Use the full project dict (with "dirs") when available so we search all
     # storage dirs for this project.  When not provided, look it up so that
@@ -468,6 +632,9 @@ def list_sessions(project_id):
     if project_id.startswith("opencode:"):
         pid = project_id.replace("opencode:", "")
         sessions = get_opencode_sessions(pid)
+    elif project_id.startswith("claude:"):
+        slug = project_id.replace("claude:", "")
+        sessions = get_claude_sessions(slug)
     else:
         # Build a minimal project dict so _get_gemini_chats_dirs works even
         # when the caller passes a bare "gemini:<name>" id (no "dirs" key).
@@ -584,6 +751,223 @@ def show_session(project_id, session_file, show_tools=False):
         render_message(msg, show_tools=show_tools)
 
 
+def _run_git(repo_path: str, args: list[str]) -> tuple[int, str]:
+    """Run a git command in the given repo. Returns (returncode, stdout)."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo_path] + args,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return result.returncode, result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return 1, ""
+
+
+def _toktrack_available() -> bool:
+    """Return True if toktrack is available on PATH."""
+    return shutil.which("toktrack") is not None
+
+
+def _run_toktrack(args: list[str]) -> dict | list | None:
+    """Run a toktrack command and return parsed JSON output, or None on failure.
+
+    Silently returns None if toktrack is not installed or the command fails.
+    """
+    if not _toktrack_available():
+        return None
+    try:
+        result = subprocess.run(
+            ["toktrack"] + args + ["--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            return None
+        return json.loads(result.stdout)
+    except (subprocess.TimeoutExpired, FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def _toktrack_cost_for_date(target_date: date) -> dict | None:
+    """Return toktrack's DailySummary dict for target_date, or None if unavailable."""
+    data = _run_toktrack(["daily"])
+    if not isinstance(data, list):
+        return None
+    target_str = target_date.isoformat()
+    for entry in data:
+        if entry.get("date") == target_str:
+            return entry
+    return None
+
+
+
+
+
+def get_git_activity(project_path: str, target_date: date) -> dict | None:
+    """Get git commit activity for a project on a specific date.
+
+    Returns a dict with commits, stats, and branches created, or None if
+    the path is not a git repo or has no relevant activity.
+    """
+    path = Path(project_path)
+    if not path.exists() or not path.is_dir():
+        print(
+            f"[warn] Skipping git check — path '{project_path}' does not exist",
+            file=sys.stderr,
+        )
+        return None
+
+    # Check if it's a git repo
+    rc, _ = _run_git(project_path, ["rev-parse", "--is-inside-work-tree"])
+    if rc != 0:
+        return None
+
+    # Determine branch: prefer main, fall back to master
+    rc, branches_out = _run_git(project_path, ["branch", "--list", "main", "master"])
+    if rc != 0 or not branches_out:
+        print(
+            f"[warn] Skipping git check for '{project_path}' — no main/master branch",
+            file=sys.stderr,
+        )
+        return None
+
+    branch = None
+    for line in branches_out.splitlines():
+        name = line.strip().lstrip("* ").strip()
+        if name == "main":
+            branch = "main"
+            break
+        elif name == "master":
+            branch = "master"
+    if not branch:
+        return None
+
+    # Get author email from repo config
+    rc, author_email = _run_git(project_path, ["config", "user.email"])
+    if rc != 0 or not author_email:
+        print(
+            f"[warn] Skipping git check for '{project_path}' — no user.email configured",
+            file=sys.stderr,
+        )
+        return None
+
+    # Date range: target_date 00:00:00 to next day 00:00:00
+    next_day = target_date + timedelta(days=1)
+    after = f"{target_date.isoformat()}T00:00:00"
+    before = f"{next_day.isoformat()}T00:00:00"
+
+    # Get commits
+    rc, log_out = _run_git(
+        project_path,
+        [
+            "log",
+            branch,
+            f"--author={author_email}",
+            f"--after={after}",
+            f"--before={before}",
+            "--format=%H|%s",
+            "--no-merges",
+        ],
+    )
+
+    commits = []
+    if rc == 0 and log_out:
+        for line in log_out.splitlines():
+            if "|" in line:
+                sha, message = line.split("|", 1)
+                commits.append({"sha": sha[:7], "message": message})
+
+    if not commits:
+        # No commits on this day — still check for branches
+        pass
+
+    # Get numstat for aggregate line counts
+    additions = 0
+    deletions = 0
+    if commits:
+        rc, stat_out = _run_git(
+            project_path,
+            [
+                "log",
+                branch,
+                f"--author={author_email}",
+                f"--after={after}",
+                f"--before={before}",
+                "--numstat",
+                "--format=",
+                "--no-merges",
+            ],
+        )
+        if rc == 0 and stat_out:
+            for line in stat_out.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    try:
+                        additions += int(parts[0])
+                        deletions += int(parts[1])
+                    except ValueError:
+                        # Binary files show "-" for add/del
+                        pass
+
+    # Best-effort branch creation detection via reflog
+    branches_created = []
+    rc, reflog_out = _run_git(
+        project_path,
+        [
+            "reflog",
+            "--date=iso",
+            "--format=%gd|%gs",
+        ],
+    )
+    if rc == 0 and reflog_out:
+        target_str = target_date.isoformat()
+        for line in reflog_out.splitlines():
+            if target_str in line and "branch: Created from" in line:
+                # Format: HEAD@{2026-04-23 10:30:00 +0200}|branch: Created from main
+                # We need the branch name from the reflog entry — it's in the ref
+                # Actually the reflog format doesn't directly give us the branch name
+                # in this format. Let's use a different approach.
+                pass
+
+    # Better approach: check each branch's reflog for creation on target_date
+    rc, all_branches_out = _run_git(
+        project_path, ["branch", "--format=%(refname:short)"]
+    )
+    if rc == 0 and all_branches_out:
+        for br_name in all_branches_out.splitlines():
+            br_name = br_name.strip()
+            if br_name in ("main", "master"):
+                continue
+            rc2, br_reflog = _run_git(
+                project_path,
+                ["reflog", "show", br_name, "--date=iso", "--format=%gd|%gs"],
+            )
+            if rc2 == 0 and br_reflog:
+                # The last entry in reflog is the creation event
+                lines = br_reflog.splitlines()
+                if lines:
+                    last_line = lines[-1]
+                    if (
+                        target_date.isoformat() in last_line
+                        and "Created from" in last_line
+                    ):
+                        branches_created.append(br_name)
+
+    if not commits and not branches_created:
+        return None
+
+    return {
+        "branch": branch,
+        "commits": commits,
+        "additions": additions,
+        "deletions": deletions,
+        "branches_created": branches_created,
+    }
+
+
 def generate_daily_digest(target_date=None):
     today = target_date or date.today()
     today_str = today.isoformat()
@@ -606,6 +990,9 @@ def generate_daily_digest(target_date=None):
         if pid.startswith("opencode:"):
             raw_pid = pid.replace("opencode:", "")
             session_files = [s["file"] for s in get_opencode_sessions(raw_pid)]
+        elif pid.startswith("claude:"):
+            raw_slug = pid.replace("claude:", "")
+            session_files = [s["file"] for s in get_claude_sessions(raw_slug)]
         else:
             seen_files: set[str] = set()
             for chats_dir in _get_gemini_chats_dirs(p):
@@ -633,7 +1020,7 @@ def generate_daily_digest(target_date=None):
                     if tokens:
                         for k, v in tokens.items():
                             if isinstance(v, (int, float)):
-                                daily_tokens[k] += v
+                                daily_tokens[k] += int(v)
 
                     for tool in msg.get("toolCalls", []):
                         provider = pid.split(":")[0]
@@ -658,7 +1045,7 @@ def generate_daily_digest(target_date=None):
         return
 
     print(f"DAILY DIGEST - {today_str}")
-    print("=" * 80)
+    print("=" * 40)
 
     if all_timestamps:
         first = min(all_timestamps)
@@ -677,42 +1064,81 @@ def generate_daily_digest(target_date=None):
     print(f"Total Tool Calls: {total_tools}")
 
     print("\nMetrics per Project:")
-    print(f"{'Project ID':<40} {'Sessions':<10} {'Tools':<10} {'Duration'}")
-    print("-" * 80)
     for pid in sorted(
         project_durations.keys(), key=lambda x: project_durations[x], reverse=True
     ):
         p = project_map[pid]
         display_id = f"{pid.split(':')[0]}:{p['name']}"
         print(
-            f"{display_id:<40} {project_sessions[pid]:<10} {project_tool_counts[pid]:<10} {project_durations[pid]}"
+            f"  {display_id} | {project_sessions[pid]} sessions | {project_tool_counts[pid]} tools | {project_durations[pid]}"
         )
 
     if daily_tool_usage:
         print("\nDaily Tool Usage Breakdown:")
         for name, count in daily_tool_usage.most_common():
-            print(f"  {name:<40}: {count}")
+            print(f"  {name}: {count}")
 
     if daily_tokens:
-        print("\nTotal Invoiced Tokens (Cumulative across all turns):")
-        token_labels = {
-            "input": "Input Tokens",
-            "output": "Output Tokens",
-            "cached": "Cached Tokens",
-            "thoughts": "Thought Tokens",
-            "tool": "Tool Tokens",
-            "total": "Grand Total",
-        }
+        print("\nTotal Invoiced Tokens:")
         for k, v in daily_tokens.items():
-            label = token_labels.get(k, k.capitalize())
-            print(f"  {label:<20}: {v:,}")
+            print(f"  {k}: {v:,}")
+
+    # --- Git Activity ---
+    # Collect git activity per unique project path (deduplicates across harnesses)
+    git_activities: dict[str, dict] = {}
+    seen_git_paths: set[str] = set()
+    for pid in digest.keys():
+        p = project_map[pid]
+        path = p.get("path", "")
+        if not path or path == "Unknown" or path in seen_git_paths:
+            continue
+        seen_git_paths.add(path)
+        activity = get_git_activity(path, today)
+        if activity:
+            git_activities[path] = activity
+
+    if git_activities:
+        print("\nGit Activity:")
+        for path, activity in sorted(git_activities.items()):
+            project_name = Path(path).name
+            branch = activity["branch"]
+            commits = activity["commits"]
+            additions = activity["additions"]
+            deletions = activity["deletions"]
+            branches_created = activity["branches_created"]
+
+            if commits:
+                print(
+                    f"  {project_name} ({branch}): "
+                    f"{len(commits)} commit{'s' if len(commits) != 1 else ''}, "
+                    f"+{additions}/-{deletions} lines"
+                )
+                for c in commits:
+                    print(f"    - {c['sha']} {c['message']}")
+            if branches_created:
+                print(
+                    f"  {project_name} branches created: "
+                    f"{', '.join(branches_created)}"
+                )
+
+    # --- Cost Summary ---
+    print("\nCost Summary:")
+    toktrack_entry = _toktrack_cost_for_date(today)
+    if toktrack_entry:
+        total_cost = toktrack_entry.get("total_cost_usd", 0.0)
+        print(f"  All Providers (toktrack): ${total_cost:.4f}")
+        for model, m in toktrack_entry.get("models", {}).items():
+            print(f"    {model}: {m.get('count', 0)} calls — ${m.get('cost_usd', 0.0):.4f}")
+    elif not _toktrack_available():
+        print("  [toktrack not installed — required for cost tracking]")
+        print("  brew install mag123c/toktrack/toktrack")
+    else:
+        print("  [no cost data for today]")
 
     for pid, messages in sorted(digest.items()):
         p = project_map[pid]
         display_id = f"{pid.split(':')[0]}:{p['name']}"
         print(f"\nPROJECT: {display_id}")
-        print("-" * 40)
-
         # Group user messages by session file, preserving order of first appearance.
         sessions_seen: list[str] = []
         sessions_map: dict[str, list[str]] = {}
@@ -734,8 +1160,6 @@ def generate_daily_digest(target_date=None):
                 topics = " | ".join(sessions_map[sf])
                 print(f"  * {topics}")
                 print(f"    -> python main.py show-session {pid} {sf}")
-
-        print("\n" + "=" * 80)
 
 
 def show_stats(project_id=None, session_file=None):
@@ -763,8 +1187,12 @@ def show_stats(project_id=None, session_file=None):
             if pid.startswith("opencode:"):
                 raw_pid = pid.replace("opencode:", "")
                 session_files = [s["file"] for s in get_opencode_sessions(raw_pid)]
+            elif pid.startswith("claude:"):
+                raw_slug = pid.replace("claude:", "")
+                session_files = [s["file"] for s in get_claude_sessions(raw_slug)]
             else:
                 seen_files: set[str] = set()
+
                 for chats_dir in _get_gemini_chats_dirs(p):
                     if chats_dir.exists():
                         for f in chats_dir.glob("*.json"):
@@ -791,7 +1219,7 @@ def show_stats(project_id=None, session_file=None):
                 if tokens:
                     for k, v in tokens.items():
                         if isinstance(v, (int, float)):
-                            total_tokens[k] += v
+                            total_tokens[k] += int(v)
 
                 for tool in msg.get("toolCalls", []):
                     name = tool.get("name", "unknown")
@@ -871,6 +1299,9 @@ def search_history(query, project_id=None, user_only=False, full_content=False):
         if pid.startswith("opencode:"):
             raw_pid = pid.replace("opencode:", "")
             session_files = [s["file"] for s in get_opencode_sessions(raw_pid)]
+        elif pid.startswith("claude:"):
+            raw_slug = pid.replace("claude:", "")
+            session_files = [s["file"] for s in get_claude_sessions(raw_slug)]
         else:
             seen_files: set[str] = set()
             for chats_dir in _get_gemini_chats_dirs(p):
@@ -975,6 +1406,62 @@ def show_opencode_metrics():
         print(f"Error reading metrics from OpenCode: {e}")
 
 
+def _print_cost_entry(entry: dict, label: str) -> None:
+    """Print one DailySummary-shaped entry (toktrack or OpenCode) as a table block."""
+    inp = entry.get("total_input_tokens", 0)
+    out = entry.get("total_output_tokens", 0)
+    cr = entry.get("total_cache_read_tokens", 0)
+    cw = entry.get("total_cache_creation_tokens", 0)
+    cost = entry.get("total_cost_usd", 0.0)
+    date_str = entry.get("date", "")
+    print(f"\n[{label}]  {date_str}")
+    print(f"  {'Input':>10} {'Output':>10} {'CacheRead':>12} {'CacheWrite':>12} {'Cost':>10}")
+    print(f"  {inp:>10,} {out:>10,} {cr:>12,} {cw:>12,} ${cost:>9.4f}")
+    for model, m in entry.get("models", {}).items():
+        mcost = m.get("cost_usd", 0.0)
+        mcount = m.get("count", 0)
+        print(f"  {model:<42} {mcount:>5} calls   ${mcost:.4f}")
+
+
+def show_cost(period: str = "daily") -> None:
+    """Print a unified cost summary for the given period.
+
+    All provider data (Claude Code, OpenCode, Gemini CLI) comes from toktrack.
+    """
+    header = f"Cost Summary — {period.capitalize()}"
+    print(header)
+    print("=" * len(header))
+
+    if not _toktrack_available():
+        print("\n[toktrack not installed — required for cost tracking]")
+        print("  brew install mag123c/toktrack/toktrack")
+        print("  https://github.com/mag123c/toktrack/releases")
+        return
+
+    if period == "stats":
+        data = _run_toktrack(["stats"])
+        if isinstance(data, dict):
+            print("\n[All Providers (toktrack)]")
+            print(f"  Total tokens:     {data.get('total_tokens', 0):,}")
+            print(f"  Daily avg tokens: {data.get('daily_avg_tokens', 0):,}")
+            print(f"  Total cost:       ${data.get('total_cost', 0.0):.4f}")
+            print(f"  Daily avg cost:   ${data.get('daily_avg_cost', 0.0):.4f}")
+            print(f"  Active days:      {data.get('active_days', 0)}")
+            peak = data.get("peak_day")
+            if peak and isinstance(peak, list) and len(peak) == 2:
+                print(f"  Peak day:         {peak[0]} ({peak[1]:,} tokens)")
+        else:
+            print("\n[toktrack returned no stats data]")
+        return
+
+    data = _run_toktrack([period])
+    if data is not None and isinstance(data, list):
+        for entry in data:
+            _print_cost_entry(entry, "All Providers (toktrack)")
+    else:
+        print("\n[No cost data available]")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="LLM History & Metrics Parser (Gemini & OpenCode)"
@@ -1064,6 +1551,19 @@ def main():
         help="Show detailed OpenCode token and cost metrics",
     )
 
+    # cost
+    p_cost = subparsers.add_parser(
+        "cost",
+        help="Show cost summary across all providers (requires toktrack)",
+    )
+    p_cost.add_argument(
+        "period",
+        nargs="?",
+        default="daily",
+        choices=["daily", "weekly", "monthly", "stats"],
+        help="Period to report: daily (default), weekly, monthly, or stats (all-time)",
+    )
+
     args = parser.parse_args()
 
     if args.command == "list-projects":
@@ -1101,6 +1601,9 @@ def main():
 
     elif args.command == "opencode-metrics":
         show_opencode_metrics()
+
+    elif args.command == "cost":
+        show_cost(args.period)
 
 
 if __name__ == "__main__":

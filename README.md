@@ -1,12 +1,13 @@
 # llm_log_digest
 
 A CLI tool for parsing, browsing, and analysing the history of LLM coding-agent sessions.
-Supports two providers out of the box:
+Supports the following providers:
 
 | Provider | Storage location |
 |---|---|
 | **Gemini CLI** | `~/.gemini/tmp/<project>/chats/*.json` |
 | **OpenCode** | `~/.local/share/opencode/opencode.db` (SQLite) |
+| **Claude Code** | `~/.claude/projects/<slug>/*.jsonl` |
 
 ---
 
@@ -17,6 +18,20 @@ Python 3.10+ (uses the `X | Y` union-type syntax).  No third-party dependencies.
 ```
 python3 main.py <subcommand> [options]
 ```
+
+---
+
+## Optional dependencies
+
+| Tool | Purpose | Install |
+|------|---------|---------|
+| `git` | Git commit activity in `daily-digest` | (usually pre-installed) |
+| [`toktrack`](https://github.com/mag123c/toktrack) | Cost tracking for all providers (Claude Code, OpenCode, Gemini CLI) | `brew install mag123c/toktrack/toktrack` or [GitHub Releases](https://github.com/mag123c/toktrack/releases) |
+
+> **Note:** If toktrack is not installed, the `cost` subcommand and the
+> cost summary in `daily-digest` will prompt you to install it.
+> The `opencode-metrics` subcommand reads directly from `opencode.db` and
+> does not require toktrack.
 
 ---
 
@@ -356,6 +371,41 @@ GRAND TOTAL                                          5685000    $1.2500
 
 ---
 
+### `cost`
+
+Show a unified cost summary across all providers.  All data (Claude Code,
+OpenCode, Gemini CLI) comes from [toktrack](https://github.com/mag123c/toktrack).
+
+```
+python3 main.py cost [daily|weekly|monthly|stats]
+```
+
+| Period | Description |
+|--------|-------------|
+| `daily` (default) | One row per day, newest first |
+| `weekly` | Aggregated by calendar week |
+| `monthly` | Aggregated by calendar month |
+| `stats` | All-time totals and averages |
+
+**Example output (`daily`)**
+
+```
+Cost Summary — Daily
+======================================================================
+
+[All Providers (toktrack)]  2026-04-30
+    Input     Output    CacheRead   CacheWrite       Cost
+   21,994     148,154  21,481,753   4,888,388   $27.5453
+  claude-opus-4-7                                90 calls   $27.5453
+  claude-opus-4-6::github-copilot               129 calls   $0.0000
+  claude-sonnet-4-6::github-copilot              10 calls   $0.0000
+```
+
+> Requires toktrack to be installed.  If missing, the command prints
+> install instructions and exits.
+
+---
+
 ## Typical session
 
 ```bash
@@ -387,7 +437,12 @@ python3 main.py daily-digest 2294-10-25   # a previous date
 # 8. OpenCode cost overview
 python3 main.py opencode-metrics
 
-# 9. Resolve an unknown Gemini hash-project
+# 9. Unified cost summary across all providers (requires toktrack)
+python3 main.py cost           # today's daily breakdown
+python3 main.py cost weekly    # this week
+python3 main.py cost stats     # all-time totals
+
+# 10. Resolve an unknown Gemini hash-project
 python3 main.py list-projects --additional-folders ~/projects ~/work
 ```
 
