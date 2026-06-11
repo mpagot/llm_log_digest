@@ -89,6 +89,58 @@ def _resolve_gemini_hashes(
     return resolved
 
 
+def resolve_claude_slug(slug: str) -> str:
+    if not slug.startswith("-home-"):
+        path = slug.replace("-", "/")
+        if slug.startswith("-"):
+            path = "/" + slug[1:].replace("-", "/")
+        return path
+
+    match = re.match(r"^-home-([^-]+)-", slug)
+    if not match:
+        path = slug.replace("-", "/")
+        if slug.startswith("-"):
+            path = "/" + slug[1:].replace("-", "/")
+        return path
+
+    username = match.group(1)
+    base_dir = Path("/home") / username
+    if not base_dir.exists():
+        base_dir = Path.home()
+
+    prefix = f"-home-{username}-"
+    remaining = slug[len(prefix):]
+
+    def find_path(current: Path, rem: str) -> Path | None:
+        if not rem:
+            return current
+        if not current.exists() or not current.is_dir():
+            return None
+        
+        try:
+            for child in current.iterdir():
+                if child.is_dir():
+                    flat_name = child.name.replace("_", "-")
+                    if rem == flat_name:
+                        return child
+                    elif rem.startswith(flat_name + "-"):
+                        res = find_path(child, rem[len(flat_name) + 1:])
+                        if res:
+                            return res
+        except PermissionError:
+            pass
+        return None
+
+    resolved = find_path(base_dir, remaining)
+    if resolved:
+        return str(resolved)
+    
+    path = slug.replace("-", "/")
+    if slug.startswith("-"):
+        path = "/" + slug[1:].replace("-", "/")
+    return path
+
+
 def get_list_projects(additional_folders: list | None = None):
     base_dir = get_base_dir()
     projects = []
@@ -200,11 +252,7 @@ def get_list_projects(additional_folders: list | None = None):
         for item in claude_dir.iterdir():
             if item.is_dir():
                 slug = item.name
-                # Reconstruct path from slug: replace hyphens with slashes
-                # e.g. -home-michelepa -> /home/michelepa
-                path = slug.replace("-", "/")
-                if slug.startswith("-"):
-                    path = "/" + slug[1:].replace("-", "/")
+                path = resolve_claude_slug(slug)
 
                 session_count = len(list(item.glob("*.jsonl")))
                 if session_count == 0:
