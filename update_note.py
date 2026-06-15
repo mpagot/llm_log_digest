@@ -1,8 +1,8 @@
 import re
 from pathlib import Path
 
-note_path = Path("/home/michelepa/Documents/obsidian_vaults/work_generic/work_generic/Captain's Log/2026-06-10.md")
-digest_path = Path("/tmp/daily_digest_2026-06-10.md")
+note_path = Path("/home/michelepa/Documents/obsidian_vaults/work_generic/work_generic/Captain's Log/2026-06-09.md")
+digest_path = Path("/tmp/daily_digest_2026-06-09.md")
 
 if not digest_path.exists():
     print(f"Error: {digest_path} does not exist.")

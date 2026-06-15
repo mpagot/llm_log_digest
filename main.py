@@ -12,6 +12,376 @@ from datetime import datetime, date, timedelta, timezone
 from collections import Counter, defaultdict
 
 
+
+# ============================================================
+# Copilot CLI provider — constants
+# ============================================================
+
+# Token rates in USD per million tokens (from github.com/DamianEdwards/copilot-cli-cost)
+COPILOT_RATES = {
+    "gpt-5-mini":        {"input": 0.25,  "cached_input": 0.025,  "cache_write": 0.0,    "output": 2.0},
+    "gpt-5.3-codex":     {"input": 1.75,  "cached_input": 0.175,  "cache_write": 0.0,    "output": 14.0},
+    "gpt-5.4":           {"input": 2.5,   "cached_input": 0.25,   "cache_write": 0.0,    "output": 15.0,
+                          "long_context": {"threshold": 272_000, "input": 5.0,  "cached_input": 0.5,  "output": 22.5}},
+    "gpt-5.4-mini":      {"input": 0.75,  "cached_input": 0.075,  "cache_write": 0.0,    "output": 4.5},
+    "gpt-5.4-nano":      {"input": 0.2,   "cached_input": 0.02,   "cache_write": 0.0,    "output": 1.25},
+    "gpt-5.5":           {"input": 5.0,   "cached_input": 0.5,    "cache_write": 0.0,    "output": 30.0,
+                          "long_context": {"threshold": 272_000, "input": 10.0, "cached_input": 1.0,  "output": 45.0}},
+    "claude-haiku-4.5":  {"input": 1.0,   "cached_input": 0.1,    "cache_write": 1.25,   "output": 5.0},
+    "claude-sonnet-4":   {"input": 3.0,   "cached_input": 0.3,    "cache_write": 3.75,   "output": 15.0},
+    "claude-sonnet-4.5": {"input": 3.0,   "cached_input": 0.3,    "cache_write": 3.75,   "output": 15.0},
+    "claude-sonnet-4.6": {"input": 3.0,   "cached_input": 0.3,    "cache_write": 3.75,   "output": 15.0},
+    "claude-opus-4.5":   {"input": 5.0,   "cached_input": 0.5,    "cache_write": 6.25,   "output": 25.0},
+    "claude-opus-4.6":   {"input": 5.0,   "cached_input": 0.5,    "cache_write": 6.25,   "output": 25.0},
+    "claude-opus-4.7":   {"input": 5.0,   "cached_input": 0.5,    "cache_write": 6.25,   "output": 25.0},
+    "claude-opus-4.8":   {"input": 5.0,   "cached_input": 0.5,    "cache_write": 6.25,   "output": 25.0},
+    "claude-fable-5":    {"input": 10.0,  "cached_input": 1.0,    "cache_write": 12.5,   "output": 50.0},
+    "gemini-2.5-pro":    {"input": 1.25,  "cached_input": 0.125,  "cache_write": 0.0,    "output": 10.0},
+    "gemini-3-flash":    {"input": 0.5,   "cached_input": 0.05,   "cache_write": 0.0,    "output": 3.0},
+    "gemini-3.1-pro":    {"input": 2.0,   "cached_input": 0.2,    "cache_write": 0.0,    "output": 12.0,
+                          "long_context": {"threshold": 200_000, "input": 4.0,  "cached_input": 0.4,  "output": 18.0}},
+    "gemini-3.5-flash":  {"input": 1.5,   "cached_input": 0.15,   "cache_write": 0.0,    "output": 9.0},
+    "mai-code-1-flash":  {"input": 0.75,  "cached_input": 0.075,  "cache_write": 0.0,    "output": 4.5},
+    "raptor-mini":       {"input": 0.25,  "cached_input": 0.025,  "cache_write": 0.0,    "output": 2.0},
+}
+
+COPILOT_MODEL_ALIASES = {
+    "gpt-5 mini":         "gpt-5-mini",
+    "gpt-5.4 mini":       "gpt-5.4-mini",
+    "gpt-5.4 nano":       "gpt-5.4-nano",
+    "claude haiku 4.5":   "claude-haiku-4.5",
+    "claude sonnet 4":    "claude-sonnet-4",
+    "claude sonnet 4.5":  "claude-sonnet-4.5",
+    "claude sonnet 4.6":  "claude-sonnet-4.6",
+    "claude opus 4.5":    "claude-opus-4.5",
+    "claude opus 4.6":    "claude-opus-4.6",
+    "claude opus 4.7":    "claude-opus-4.7",
+    "claude opus 4.8":    "claude-opus-4.8",
+    "claude fable 5":     "claude-fable-5",
+    "gemini 2.5 pro":     "gemini-2.5-pro",
+    "gemini 3 flash":     "gemini-3-flash",
+    "gemini 3.1 pro":     "gemini-3.1-pro",
+    "gemini 3.5 flash":   "gemini-3.5-flash",
+    "goldeneye":          "mai-code-1-flash",
+    "mai code 1 flash":   "mai-code-1-flash",
+    "raptor mini":        "raptor-mini",
+}
+
+# Monthly AI credit allotments per plan (base + promotional until 2026-09-01)
+COPILOT_PLAN_CREDITS = {
+    "free":       0,
+    "pro":        1500,    # 1000 base + 500 flex
+    "pro-plus":   7000,    # 3900 base + 3100 flex
+    "max":        20000,   # 10000 base + 10000 flex
+    "business":   3000,    # 1900 base + 1100 promotional
+    "enterprise": 7000,    # 3900 base + 3100 promotional
+    "student":    0,
+}
+
+COPILOT_AI_CREDIT_USD = 0.01  # 1 AI credit = $0.01 USD
+
+
+# ============================================================
+# Copilot CLI provider — helper functions
+# ============================================================
+
+def get_copilot_session_state_dir():
+    return Path.home() / ".copilot" / "session-state"
+
+
+def get_copilot_live_sessions_dir():
+    return Path.home() / ".cache" / "copilot-cli-cost" / "live-sessions"
+
+
+def get_copilot_subscription():
+    """Read cached subscription info (plan, login) written by copilot-cli-cost."""
+    p = Path.home() / ".cache" / "copilot-cli-cost" / "current-subscription.json"
+    try:
+        return json.loads(p.read_text()) if p.exists() else {}
+    except Exception:
+        return {}
+
+
+def parse_workspace_yaml(path):
+    """Parse the simple flat key: value YAML used by Copilot CLI workspace files."""
+    result = {}
+    try:
+        for line in Path(path).read_text().splitlines():
+            m = re.match(r'^([A-Za-z0-9_-]+):\s*(.*)$', line.strip())
+            if m:
+                k = m.group(1)
+                v = m.group(2).strip().strip('\'"')
+                result[k] = v
+    except Exception:
+        pass
+    return result
+
+
+def normalize_copilot_model_id(model: str) -> str:
+    """Normalize a raw model name to the canonical key used in COPILOT_RATES."""
+    raw = str(model or "").strip().lower()
+    if raw in COPILOT_MODEL_ALIASES:
+        return COPILOT_MODEL_ALIASES[raw]
+    normalized = re.sub(r'\s+', '-', raw)
+    if normalized in COPILOT_RATES:
+        return normalized
+    # Prefix match: pick the longest key that is a prefix of normalized
+    matches = [
+        k for k in COPILOT_RATES
+        if normalized == k
+        or normalized.startswith(k + '-')
+        or normalized.startswith(k + '(')
+    ]
+    return sorted(matches, key=len, reverse=True)[0] if matches else normalized
+
+
+def get_copilot_rate(model_id: str, input_tokens: int = 0) -> dict | None:
+    """Return the applicable rate dict for a model (respects long-context tier)."""
+    rate = COPILOT_RATES.get(model_id)
+    if rate is None:
+        return None
+    lc = rate.get("long_context")
+    if lc and input_tokens > lc["threshold"]:
+        return {"input": lc["input"], "cached_input": lc["cached_input"],
+                "cache_write": rate.get("cache_write", 0.0), "output": lc["output"]}
+    return rate
+
+
+def calculate_copilot_cost(model_usage: list) -> dict:
+    """
+    Calculate USD cost and AI credits from a list of per-model usage dicts.
+
+    Each item should have:
+      model, inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens
+    Optionally:
+      totalNanoAiu  — if present, used directly instead of token-rate estimate.
+
+    Returns {"total_usd", "ai_credits", "model_breakdown"}.
+    """
+    M = 1_000_000
+    breakdown = []
+    total_usd = 0.0
+
+    for u in model_usage:
+        model_id = normalize_copilot_model_id(u.get("model", ""))
+        nano_aiu = u.get("totalNanoAiu")
+
+        if nano_aiu is not None and nano_aiu > 0:
+            item_usd = round((nano_aiu / 1_000_000_000) * COPILOT_AI_CREDIT_USD, 6)
+            ai_credits = round(nano_aiu / 1_000_000_000, 6)
+            source = "copilot-aiu"
+        else:
+            input_tok    = int(u.get("inputTokens", 0) or 0)
+            cached_in    = int(u.get("cachedInputTokens", 0) or 0)
+            cache_write  = int(u.get("cacheWriteTokens", 0) or 0)
+            output_tok   = int(u.get("outputTokens", 0) or 0)
+            uncached_in  = max(input_tok - cached_in, 0)
+
+            rate = get_copilot_rate(model_id, input_tok)
+            if rate:
+                item_usd = round(
+                    (uncached_in  / M) * rate["input"]
+                    + (cached_in   / M) * rate["cached_input"]
+                    + (cache_write / M) * rate.get("cache_write", 0.0)
+                    + (output_tok  / M) * rate["output"],
+                    6,
+                )
+            else:
+                item_usd = 0.0
+            ai_credits = round(item_usd / COPILOT_AI_CREDIT_USD, 6)
+            source = "token-rate-estimate"
+
+        total_usd += item_usd
+        breakdown.append({
+            "model":               model_id,
+            "display_name":        u.get("model", model_id),
+            "requests":            int(u.get("requests", 0) or 0),
+            "input_tokens":        int(u.get("inputTokens", 0) or 0),
+            "cached_input_tokens": int(u.get("cachedInputTokens", 0) or 0),
+            "output_tokens":       int(u.get("outputTokens", 0) or 0),
+            "total_usd":           item_usd,
+            "ai_credits":          ai_credits,
+            "source":              source,
+        })
+
+    total_usd = round(total_usd, 6)
+    return {
+        "total_usd":       total_usd,
+        "ai_credits":      round(total_usd / COPILOT_AI_CREDIT_USD, 6),
+        "model_breakdown": breakdown,
+    }
+
+
+def get_copilot_live_snapshot(session_id: str) -> dict | None:
+    """Read the live cost snapshot written by the copilot-cli-cost statusline bridge."""
+    path = get_copilot_live_sessions_dir() / f"{session_id}.json"
+    try:
+        return json.loads(path.read_text()) if path.exists() else None
+    except Exception:
+        return None
+
+
+def get_copilot_projects():
+    """Return all Copilot CLI projects, grouped by cwd directory."""
+    state_dir = get_copilot_session_state_dir()
+    if not state_dir.exists():
+        return []
+
+    cwd_to_sessions: dict[str, list[str]] = defaultdict(list)
+    for session_dir in state_dir.iterdir():
+        if not session_dir.is_dir():
+            continue
+        ws = parse_workspace_yaml(session_dir / "workspace.yaml")
+        cwd = ws.get("cwd") or "unknown"
+        cwd_to_sessions[cwd].append(session_dir.name)
+
+    projects = []
+    seen_names: Counter = Counter(Path(c).name for c in cwd_to_sessions)
+
+    for cwd, session_ids in sorted(cwd_to_sessions.items()):
+        base = Path(cwd).name if cwd != "unknown" else "unknown"
+        # Disambiguate with parent dir when two projects share a basename
+        if seen_names[base] > 1 and cwd != "unknown":
+            disambig = Path(cwd).parent.name
+            proj_id = f"copilot:{disambig}-{base}"
+        else:
+            proj_id = f"copilot:{base}"
+
+        projects.append({
+            "name":    base,
+            "path":    cwd,
+            "_cwd":    cwd,
+            "sessions": len(session_ids),
+            "id":      proj_id,
+        })
+    return projects
+
+
+def _get_copilot_project(project_id: str) -> dict | None:
+    return next((p for p in get_copilot_projects() if p["id"] == project_id), None)
+
+
+def get_copilot_sessions_for_cwd(cwd: str) -> list[dict]:
+    """List all Copilot CLI sessions under a given cwd, newest first."""
+    state_dir = get_copilot_session_state_dir()
+    if not state_dir.exists():
+        return []
+
+    sessions = []
+    for session_dir in state_dir.iterdir():
+        if not session_dir.is_dir():
+            continue
+        ws = parse_workspace_yaml(session_dir / "workspace.yaml")
+        if ws.get("cwd") != cwd:
+            continue
+
+        session_id = session_dir.name
+        num_messages = num_tools = 0
+        events_path = session_dir / "events.jsonl"
+        if events_path.exists():
+            try:
+                for line in events_path.read_text().splitlines():
+                    if not line.strip():
+                        continue
+                    e = json.loads(line)
+                    t = e.get("type", "")
+                    if t in ("user.message", "assistant.message"):
+                        num_messages += 1
+                    elif t == "tool.execution_start":
+                        num_tools += 1
+            except Exception:
+                pass
+
+        sessions.append({
+            "file":        session_id,
+            "startTime":   ws.get("created_at"),
+            "lastUpdated": ws.get("updated_at"),
+            "numMessages": num_messages,
+            "numTools":    num_tools,
+            "name":        ws.get("name") or ws.get("summary") or "",
+        })
+
+    return sorted(sessions, key=lambda s: str(s.get("startTime") or ""), reverse=True)
+
+
+def get_copilot_session_data(session_id: str) -> dict | None:
+    """
+    Parse a Copilot CLI session from events.jsonl into the common message format.
+    Returns a dict with keys: startTime, lastUpdated, messages.
+    """
+    state_dir = get_copilot_session_state_dir()
+    session_dir = state_dir / session_id
+    events_path = session_dir / "events.jsonl"
+    if not events_path.exists():
+        return None
+
+    ws = parse_workspace_yaml(session_dir / "workspace.yaml")
+
+    # First pass: collect tool execution results (success/error) by toolCallId
+    tool_results: dict[str, bool] = {}
+    raw_events = []
+    try:
+        for line in events_path.read_text().splitlines():
+            if not line.strip():
+                continue
+            e = json.loads(line)
+            raw_events.append(e)
+            if e.get("type") == "tool.execution_complete":
+                d = e.get("data", {})
+                tcid = d.get("toolCallId", "")
+                if tcid:
+                    tool_results[tcid] = bool(d.get("success", True))
+    except Exception as err:
+        print(f"Error reading Copilot session {session_id}: {err}")
+        return None
+
+    messages = []
+    for e in raw_events:
+        t   = e.get("type", "")
+        ts  = e.get("timestamp", "")
+
+        if t == "user.message":
+            content = (e.get("data", {}).get("content") or "").strip()
+            if content:
+                messages.append({
+                    "type":      "USER",
+                    "timestamp": ts,
+                    "content":   content,
+                    "toolCalls": [],
+                })
+
+        elif t == "assistant.message":
+            d         = e.get("data", {})
+            content   = (d.get("content") or "").strip()
+            out_tok   = int(d.get("outputTokens") or 0)
+            model     = d.get("model", "")
+            tool_calls = []
+            for tr in d.get("toolRequests", []):
+                tc_id  = tr.get("toolCallId", "")
+                ok     = tool_results.get(tc_id, True)
+                tool_calls.append({
+                    "name":   tr.get("name", "unknown"),
+                    "status": "success" if ok else "error",
+                    "result": [],
+                })
+
+            messages.append({
+                "type":      "COPILOT",
+                "timestamp": ts,
+                "content":   content,
+                "tokens":    {"output": out_tok} if out_tok else {},
+                "model":     model,
+                "toolCalls": tool_calls,
+                "tool_only": not content and bool(tool_calls),
+            })
+
+    return {
+        "startTime":   ws.get("created_at"),
+        "lastUpdated": ws.get("updated_at"),
+        "messages":    messages,
+    }
+
+
 def get_base_dir():
     return Path.home() / ".gemini" / "tmp"
 
@@ -266,6 +636,9 @@ def get_list_projects(additional_folders: list | None = None):
                         "id": f"claude:{slug}",
                     }
                 )
+
+    for cp in get_copilot_projects():
+        projects.append(cp)
 
     return projects
 
@@ -624,6 +997,8 @@ def get_claude_session_data(project_slug, session_file):
 def get_session_data(project_id, session_file, _project_dict=None):
     if project_id.startswith("opencode:"):
         return get_opencode_session_data(session_file)
+    if project_id.startswith("copilot:"):
+        return get_copilot_session_data(session_file)
     if project_id.startswith("claude:"):
         slug = project_id.replace("claude:", "")
         return get_claude_session_data(slug, session_file)
@@ -683,6 +1058,12 @@ def list_sessions(project_id):
     elif project_id.startswith("claude:"):
         slug = project_id.replace("claude:", "")
         sessions = get_claude_sessions(slug)
+    elif project_id.startswith("copilot:"):
+        proj = _get_copilot_project(project_id)
+        if not proj:
+            print(f"Error: No Copilot project found with ID {project_id}")
+            return
+        sessions = get_copilot_sessions_for_cwd(proj["_cwd"])
     else:
         # Build a minimal project dict so _get_gemini_chats_dirs works even
         # when the caller passes a bare "gemini:<name>" id (no "dirs" key).
@@ -773,7 +1154,7 @@ def render_message(msg, show_tools=False):
     print("-" * 20)
     print(content)
 
-    if mtype == "GEMINI":
+    if mtype in ("GEMINI", "COPILOT"):
         if "thoughts" in msg:
             print("\n  Thoughts:")
             for thought in msg["thoughts"]:
@@ -1041,6 +1422,9 @@ def generate_daily_digest(target_date=None):
         elif pid.startswith("claude:"):
             raw_slug = pid.replace("claude:", "")
             session_files = [s["file"] for s in get_claude_sessions(raw_slug)]
+        elif pid.startswith("copilot:"):
+            proj = _get_copilot_project(pid)
+            session_files = [s["file"] for s in get_copilot_sessions_for_cwd(proj["_cwd"])] if proj else []
         else:
             seen_files: set[str] = set()
             for chats_dir in _get_gemini_chats_dirs(p):
@@ -1238,6 +1622,9 @@ def show_stats(project_id=None, session_file=None):
             elif pid.startswith("claude:"):
                 raw_slug = pid.replace("claude:", "")
                 session_files = [s["file"] for s in get_claude_sessions(raw_slug)]
+            elif pid.startswith("copilot:"):
+                proj = _get_copilot_project(pid)
+                session_files = [s["file"] for s in get_copilot_sessions_for_cwd(proj["_cwd"])] if proj else []
             else:
                 seen_files: set[str] = set()
 
@@ -1350,6 +1737,9 @@ def search_history(query, project_id=None, user_only=False, full_content=False):
         elif pid.startswith("claude:"):
             raw_slug = pid.replace("claude:", "")
             session_files = [s["file"] for s in get_claude_sessions(raw_slug)]
+        elif pid.startswith("copilot:"):
+            proj = _get_copilot_project(pid)
+            session_files = [s["file"] for s in get_copilot_sessions_for_cwd(proj["_cwd"])] if proj else []
         else:
             seen_files: set[str] = set()
             for chats_dir in _get_gemini_chats_dirs(p):
@@ -1510,6 +1900,146 @@ def show_cost(period: str = "daily") -> None:
         print("\n[No cost data available]")
 
 
+
+def show_copilot_metrics() -> None:
+    """Show per-session and per-model token & cost breakdown for all Copilot CLI sessions.
+
+    Data sources (in priority order):
+    1. Live snapshot (~/.cache/copilot-cli-cost/live-sessions/) — has input + output tokens
+    2. events.jsonl — output tokens only (input not recorded per-turn)
+    """
+    state_dir = get_copilot_session_state_dir()
+    if not state_dir.exists():
+        print("No Copilot CLI session state found (~/.copilot/session-state).")
+        return
+
+    sub   = get_copilot_subscription()
+    plan  = sub.get("plan", "unknown")
+    login = sub.get("login", "unknown")
+
+    print("Copilot CLI Token & Cost Metrics")
+    print("=" * 60)
+    print(f"User: {login}   Plan: {plan}   (1 AI credit = ${COPILOT_AI_CREDIT_USD:.2f})")
+    monthly = COPILOT_PLAN_CREDITS.get(plan)
+    if monthly is not None:
+        print(f"Monthly AI credit allowance: {monthly:,}")
+    print()
+
+    sessions_with_data = []
+    model_totals: dict[str, dict] = {}
+    grand_total_usd = 0.0
+
+    for session_dir in sorted(state_dir.iterdir()):
+        if not session_dir.is_dir():
+            continue
+
+        session_id = session_dir.name
+        ws         = parse_workspace_yaml(session_dir / "workspace.yaml")
+        name       = ws.get("name") or ws.get("summary") or session_id[:8]
+        cwd        = ws.get("cwd", "?")
+        updated    = ws.get("updated_at", "")
+
+        # --- choose data source ---
+        snapshot   = get_copilot_live_snapshot(session_id)
+        model_usage = []
+        source      = "events-output-only"
+
+        if snapshot and snapshot.get("modelUsage"):
+            model_usage = snapshot["modelUsage"]
+            source      = "live-snapshot"
+        elif snapshot and (snapshot.get("totalNanoAiu") or 0) > 0:
+            model_usage = [{
+                "model":        snapshot.get("currentModel", "unknown"),
+                "inputTokens":  0,
+                "outputTokens": snapshot.get("lastCallOutputTokens", 0),
+                "totalNanoAiu": snapshot["totalNanoAiu"],
+            }]
+            source = "live-snapshot-aiu"
+        else:
+            events_path = session_dir / "events.jsonl"
+            if events_path.exists():
+                by_model: dict[str, dict] = {}
+                try:
+                    for line in events_path.read_text().splitlines():
+                        if not line.strip():
+                            continue
+                        e = json.loads(line)
+                        if e.get("type") == "assistant.message":
+                            d  = e.get("data", {})
+                            m  = d.get("model", "unknown")
+                            tk = int(d.get("outputTokens") or 0)
+                            if m not in by_model:
+                                by_model[m] = {
+                                    "model": m, "requests": 0,
+                                    "inputTokens": 0, "cachedInputTokens": 0,
+                                    "cacheWriteTokens": 0, "outputTokens": 0,
+                                }
+                            by_model[m]["outputTokens"] += tk
+                            by_model[m]["requests"]     += 1
+                except Exception:
+                    pass
+                model_usage = list(by_model.values())
+
+        if not model_usage:
+            continue
+        if not any(int(u.get("outputTokens") or 0) > 0 or (u.get("totalNanoAiu") or 0) > 0
+                   for u in model_usage):
+            continue  # skip sessions with no recorded usage
+
+        cost = calculate_copilot_cost(model_usage)
+        grand_total_usd += cost["total_usd"]
+
+        for mb in cost["model_breakdown"]:
+            mid = mb["model"]
+            if mid not in model_totals:
+                model_totals[mid] = {"output_tokens": 0, "ai_credits": 0.0, "total_usd": 0.0}
+            model_totals[mid]["output_tokens"] += mb["output_tokens"]
+            model_totals[mid]["ai_credits"]    += mb["ai_credits"]
+            model_totals[mid]["total_usd"]     += mb["total_usd"]
+
+        sessions_with_data.append({
+            "session_id": session_id,
+            "name":       name,
+            "cwd":        cwd,
+            "updated":    updated,
+            "cost":       cost,
+            "source":     source,
+        })
+
+    if not sessions_with_data:
+        print("No Copilot CLI sessions with token data found.")
+        return
+
+    # --- per-session table ---
+    print(f"{'Session':<36} {'Project':<22} {'Credits':>8} {'USD':>10}  {'Source'}")
+    print("-" * 95)
+    for s in sorted(sessions_with_data, key=lambda x: x["updated"], reverse=True):
+        proj = Path(s["cwd"]).name if s["cwd"] not in ("?", "unknown") else "?"
+        print(
+            f"{s['session_id']:<36} {proj:<22} "
+            f"{s['cost']['ai_credits']:>8.1f} ${s['cost']['total_usd']:>9.4f}  {s['source']}"
+        )
+
+    # --- per-model aggregate ---
+    if model_totals:
+        print()
+        print(f"{'Model':<28} {'Output Tok':>12} {'AI Credits':>12} {'USD':>10}")
+        print("-" * 68)
+        for mid, mt in sorted(model_totals.items(), key=lambda x: -x[1]["total_usd"]):
+            print(
+                f"{mid:<28} {mt['output_tokens']:>12,} "
+                f"{mt['ai_credits']:>12.1f} ${mt['total_usd']:>9.4f}"
+            )
+        print("-" * 68)
+        grand_credits = round(grand_total_usd / COPILOT_AI_CREDIT_USD, 1)
+        grand_out     = sum(mt["output_tokens"] for mt in model_totals.values())
+        print(f"{'GRAND TOTAL':<28} {grand_out:>12,} {grand_credits:>12.1f} ${grand_total_usd:>9.4f}")
+
+        if monthly and monthly > 0:
+            pct = min(grand_credits / monthly * 100, 100)
+            print(f"\nMonthly allowance usage: {pct:.1f}% of {monthly:,} credits ({plan})")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="LLM History & Metrics Parser (Gemini & OpenCode)"
@@ -1599,6 +2129,12 @@ def main():
         help="Show detailed OpenCode token and cost metrics",
     )
 
+    # copilot-metrics
+    subparsers.add_parser(
+        "copilot-metrics",
+        help="Show Copilot CLI session token & cost breakdown",
+    )
+
     # cost
     p_cost = subparsers.add_parser(
         "cost",
@@ -1649,6 +2185,9 @@ def main():
 
     elif args.command == "opencode-metrics":
         show_opencode_metrics()
+
+    elif args.command == "copilot-metrics":
+        show_copilot_metrics()
 
     elif args.command == "cost":
         show_cost(args.period)
